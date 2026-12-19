@@ -29,6 +29,8 @@ export interface Wearer{
  eyeHeight:number|null
  /** the camera is in this avatar's head (the body should leave its head out for this viewer, except in mirrors) */
  firstPerson:boolean
+ /** Only true when the host reports the local third-person camera. */
+ thirdPerson?:boolean
  /** shared clock, seconds */
  t:number
 }
@@ -68,6 +70,8 @@ export interface WornBody{
  nested(inside:boolean,w:Wearer|null):void
  /** the render is over (take yourself out of the scene again) */
  done?():void
+ /** Undo a temporary camera change, including on an interrupted render (kaiju). */
+ after?():void
  /** nothing to draw now */
  hide():void
 }
@@ -92,20 +96,36 @@ interface Found{
 
 // One render transaction per scene (a mirror's render inside the main one keeps the same state).
 type Hook={before(depth:number,camera:Camera|null):void;after(depth:number):void}
-type Mgr={hooks:Set<Hook>;dispose():void}
+type Mgr={hooks:Set<Hook>;claimed:Set<Bone>;dispose():void}
 export type RenderHook=Hook
-const managers=new WeakMap<Scene,Mgr>()
+// Federation gives each item its own module. Share only the render transaction on this scene.
+const managerKey=Symbol.for('gorilla-morph-system.render.v1')
 export function managerFor(scene:Scene):Mgr{
- let m=managers.get(scene)
- if(m)return m
+ const host=scene as Scene&{[managerKey]?:Mgr}
+ if(host[managerKey])return host[managerKey]
  const hooks=new Set<Hook>(),before=scene.onBeforeRender,after=scene.onAfterRender
+ const claimed=new Set<Bone>()
  let depth=0
- const onBefore:typeof scene.onBeforeRender=function(this:Scene,...args){depth++;try{before.call(this,...args)}finally{for(const h of hooks)h.before(depth,(args[2] as Camera|undefined)??null)}}
- const onAfter:typeof scene.onAfterRender=function(this:Scene,...args){try{after.call(this,...args)}finally{for(const h of hooks)h.after(depth);depth=Math.max(0,depth-1)}}
+ const onBefore:typeof scene.onBeforeRender=function(this:Scene,...args){
+  depth++
+  try{before.call(this,...args)}finally{for(const h of hooks)h.before(depth,args[2]??null)}
+ }
+ const onAfter:typeof scene.onAfterRender=function(this:Scene,...args){
+  try{after.call(this,...args)}finally{
+   try{for(const h of hooks)h.after(depth)}finally{
+    depth=Math.max(0,depth-1)
+    if(!depth)claimed.clear()
+   }
+  }
+ }
  scene.onBeforeRender=onBefore;scene.onAfterRender=onAfter
- m={hooks,dispose(){if(scene.onBeforeRender===onBefore)scene.onBeforeRender=before;if(scene.onAfterRender===onAfter)scene.onAfterRender=after;managers.delete(scene)}}
- managers.set(scene,m)
- return m
+ const manager={hooks,claimed,dispose(){
+  if(scene.onBeforeRender===onBefore)scene.onBeforeRender=before
+  if(scene.onAfterRender===onAfter)scene.onAfterRender=after
+  delete host[managerKey]
+ }}
+ Object.defineProperty(host,managerKey,{value:manager,configurable:true})
+ return manager
 }
 
 /** every mesh drawn by these skeletons, or hung on one of their bones (hair, hats) */
@@ -135,7 +155,7 @@ export class AvatarReader{
  private found:Found|null=null
  private scannedAt=-Infinity
  private note=''
- private hidden:{o:Object3D;was:boolean}[]=[]
+ private hidden:Object3D[]=[]
  private mgr:Mgr
  private hook:Hook
  private reading:AvatarReading
@@ -145,12 +165,12 @@ export class AvatarReader{
   this.mgr=managerFor(scene)
   this.hook={
    before:(depth,camera)=>{
-    if(depth===1){this.restore();this.reading.camera=camera;if(this.wearer&&this.status==='worn')this.render()}
-    else this.body.nested(true,this.wearer)
+    if(depth===1){this.restore();this.body.after?.();this.reading.camera=camera;if(this.wearer&&this.status==='worn')this.render()}
+    else if(depth===2)this.body.nested(true,this.wearer)
    },
    after:depth=>{
-    if(depth===1){this.restore();this.body.done?.()}
-    else this.body.nested(false,this.wearer)
+    if(depth===1){this.restore();this.body.after?.();this.body.done?.()}
+    else if(depth===2)this.body.nested(false,this.wearer)
    },
   }
   this.mgr.hooks.add(this.hook)
@@ -176,7 +196,8 @@ export class AvatarReader{
    return
   }
   if(!was||was.userId!==wearer.userId){this.found=null;this.selection=null;this.scannedAt=-Infinity;this.note=''}
-  this.wearer={...wearer,feet:wearer.feet.clone()}
+  if(was){const feet=was.feet.copy(wearer.feet);Object.assign(was,wearer);was.feet=feet;was.thirdPerson=wearer.thirdPerson}
+  else this.wearer={...wearer,feet:wearer.feet.clone()}
   const t=now()
   if(this.found&&!within(this.found.rig.bones.hips,this.scene))this.found=null
   if(!this.found&&t-this.scannedAt>RESCAN_S){this.scannedAt=t;this.find(wearer)}
@@ -208,9 +229,9 @@ export class AvatarReader{
   const note=s.status+':'+(s.roles?.method??s.diagnosis?.reason??'')
   if(note!==this.note){
    this.note=note
-   const who=w.isLocal?'your avatar':`avatar of ${w.userId}`
+   const who=w.isLocal?'your avatar':'remote avatar'
    if(found)console.info(`[${this.tag}] ${who}: worn (skeleton read by ${s.roles?.method??'?'})`)
-   else if(s.status==='unsupported'||s.status==='ambiguous-owner')console.warn(`[${this.tag}] ${who}: cannot be worn, the skeleton could not be read safely: ${s.diagnosis?.reason}`,s.diagnosis)
+   else if(s.status==='unsupported'||s.status==='ambiguous-owner')console.warn(`[${this.tag}] ${who}: cannot be worn, the skeleton could not be read safely: ${s.diagnosis?.reason}`)
    else console.debug(`[${this.tag}] ${who}: looking for the avatar (${s.status})`)
   }
  }
@@ -231,8 +252,11 @@ export class AvatarReader{
   const f=this.found,w=this.wearer
   if(!f||!w)return
   const b=f.rig.bones,info=f.info,r=this.reading
+  // Never hide or restore the same avatar twice during one render.
+  if(this.mgr.claimed.has(b.hips)){this.body.hide();return}
+  this.mgr.claimed.add(b.hips)
   try{
-   if(!this.showAvatar)for(const o of f.meshes){this.hidden.push({o,was:o.visible});o.visible=false}
+   if(!this.showAvatar)for(const o of f.meshes)if(o.visible){this.hidden.push(o);o.visible=false}
    this.hiddenCount=f.meshes.length
    // how big the avatar is in the world: its leg is as long as it always is
    const legW=b.leftUpperLeg.getWorldPosition(va).distanceTo(b.leftLowerLeg.getWorldPosition(vb))+vb.distanceTo(b.leftFoot.getWorldPosition(vc))
@@ -245,6 +269,7 @@ export class AvatarReader{
    r.heading=Math.atan2(va.x,va.z)
    this.body.pose(r,w)
   }catch(error){
+   this.mgr.claimed.delete(b.hips)
    this.restore()
    this.body.hide()
    console.warn(`[${this.tag}] could not follow the avatar`,error)
@@ -252,7 +277,7 @@ export class AvatarReader{
  }
 
  private restore(){
-  for(const {o,was} of this.hidden)o.visible=was
+  for(const o of this.hidden)o.visible=true
   this.hidden.length=0
  }
 
@@ -263,6 +288,8 @@ export class AvatarReader{
 
  dispose(){
   this.restore()
+  this.body.after?.()
+  this.body.done?.()
   this.mgr.hooks.delete(this.hook)
   if(!this.mgr.hooks.size)this.mgr.dispose()
  }

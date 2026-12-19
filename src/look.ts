@@ -77,20 +77,25 @@ export class Look{
  readonly parts:Part[]=[]
  readonly skeletons:{bones:number[];inverses:Matrix4[]}[]=[]
  readonly roles:Record<string,number>={}
- private bornAt=performance.now()
+ private settleUntil=performance.now()+6000
+ private source?:WeakRef<Mesh>
+ private first:Puppet|null=null
  private spent=new Set<BufferGeometry>()
  private onSpent=(e:{target:unknown})=>{this.spent.add(e.target as BufferGeometry)}
  private constructor(readonly sign:BodySign,/** its size in the world against its own file */readonly size:number,/** eye height in the world (m) */readonly eye:number){}
 
  /** Take the look of the avatar this rig belongs to. Throws when there is nothing that can be drawn. */
- static take(scene:Scene,raw:HumanoidRig,related:Skeleton[],eyeHeight:number|null):Look{
+ static take(scene:Scene,raw:HumanoidRig,related:Skeleton[],eyeHeight:number|null,expected:BodySign|null=null):Look{
   const {info,c:toModel}=canon(raw),b=raw.bones,rig=raw
   const legW=b.leftUpperLeg.getWorldPosition(v).distanceTo(b.leftLowerLeg.getWorldPosition(v2))+v2.distanceTo(b.leftFoot.getWorldPosition(one))
   const size=legW/Math.max(1e-6,info.legLength)
   const eye=eyeHeight??(info.hipHeight+info.restHeadLocal.y+0.09*info.legLength)*size
   const meshes=drawn(scene,[rig.skeleton,...related])
   if(!meshes.length)throw new Error('no meshes')
-  const look=new Look(bodySign(info,pointsOf(meshes)),size,eye)
+  const sign=bodySign(info,pointsOf(meshes))
+  if(expected&&!sameBody(expected,sign))throw new Error('another avatar now')
+  const look=new Look(sign,size,eye)
+  look.source=new WeakRef(raw.mesh)
   look.ankle=info.ankleHeight;look.hip=info.hipHeight
   const chain=(o:Object3D)=>{const c:Object3D[]=[];for(let n:Object3D|null=o;n;n=n.parent)c.unshift(n);return c}
   // the lowest node that holds the hips and every mesh
@@ -131,7 +136,7 @@ export class Look{
   look.main=skeletons.indexOf(rig.skeleton)
   for(const [role,bone] of Object.entries(b))if(index.has(bone))look.roles[role]=index.get(bone)!
   const copies=new Map<Material,Material>()
-  for(const o of meshes){
+  try{for(const o of meshes){
    const skinned=(o as SkinnedMesh).isSkinnedMesh?o as SkinnedMesh:null
    const masked=o.layers.isEnabled(THIRD_PERSON_ONLY)
    const copy=(x:Material)=>{
@@ -143,12 +148,17 @@ export class Look{
    look.parts.push({geometry:o.geometry,material:Array.isArray(o.material)?o.material.map(copy):copy(o.material),
     skeleton:skinned?skeletons.indexOf(skinned.skeleton):-1,parent:skinned?0:o.parent?add(o.parent):0,local:skinned?new Matrix4():o.matrix.clone(),
     bind:skinned?skinned.bindMatrix.clone():new Matrix4(),order:o.renderOrder,morph:o.morphTargetInfluences?.slice(),from:o.morphTargetInfluences?o:null,cast:true,receive:o.receiveShadow})
-   o.geometry.addEventListener('dispose',this.listener(look))
-  }
+  }}catch(error){for(const m of copies.values())m.dispose();throw error}
   look.materials=[...copies.values()]
+  for(const p of look.parts)p.geometry.addEventListener('dispose',look.onSpent as never)
   return look
  }
- private static listener(look:Look){return look.onSpent as never}
+ /** An owner can confirm a new viewer's request only while the original mesh is still in this scene. */
+ sourcePresent(scene:Scene){
+  if(this.spent.size)return false
+  for(let n:Object3D|null|undefined=this.source?.deref();n;n=n.parent)if(n===scene)return true
+  return false
+ }
  main=0
  toModel=new Matrix4()
  ankle=0
@@ -160,7 +170,8 @@ export class Look{
   * seconds each shape keeps the smallest value seen: a blink opens again, a smile that never moves stays.
   */
  settle(){
-  if(performance.now()-this.bornAt>6000){for(const p of this.parts)p.from=null;return}
+  if(!this.settleUntil)return
+  if(performance.now()>this.settleUntil){for(const p of this.parts)p.from=null;this.settleUntil=0;return}
   for(const p of this.parts){
    const now=p.from?.morphTargetInfluences
    if(!now||!p.morph)continue
@@ -168,14 +179,17 @@ export class Look{
   }
  }
 
- puppet(){return new Puppet(this)}
+ /** Validate once before publishing. The stand consumes that same puppet. */
+ prepare(){this.first??=new Puppet(this)}
+ puppet(){const p=this.first;this.first=null;return p??new Puppet(this)}
 
  dispose(){
+  this.first?.dispose();this.first=null
   for(const x of this.materials)x.dispose()
   for(const p of this.parts){
    p.geometry.removeEventListener('dispose',this.onSpent as never)
    // its owner has let go of it already (and drawing the look brought it back to the GPU): nobody else will free it
-   if(this.spent.has(p.geometry))p.geometry.dispose()
+   if(this.spent.delete(p.geometry))p.geometry.dispose()
    p.from=null
   }
  }
@@ -291,17 +305,18 @@ export class Puppet{
  dispose(){this.leave();for(const s of this.skeletons)s.dispose();for(const x of this.lines)x.dispose()}
 }
 
+const base=new Quaternion(),X=new Vector3(1,0,0),Z=new Vector3(0,0,1),e=new Quaternion()
+const arm={left:new Quaternion(),right:new Quaternion()},from=new Vector3(),target=new Vector3(),restHips=new Vector3()
 /** Standing at ease on the stand: arms down, fingers a little bent, breathing. */
 export function atEase(p:Puppet,heading:number,t:number){
- const base=new Quaternion().setFromAxisAngle(Y,heading),L=p.info.limbs
+ base.setFromAxisAngle(Y,heading)
+ const L=p.info.limbs
  const breath=Math.sin(t*1.5),sway=Math.sin(t*0.31)
- const X=new Vector3(1,0,0),Z=new Vector3(0,0,1),e=new Quaternion()
- const arm={left:new Quaternion(),right:new Quaternion()}
  for(const side of ['left','right'] as const){
   const s=side==='left'?1:-1
   // from the way the file holds its arms (T or A) to hanging a little away from the body
-  const from=new Vector3(0,1,0).applyQuaternion(L[side].upperRest)
-  arm[side].setFromUnitVectors(from,new Vector3(s*(0.2+0.006*breath),-0.975,0.03).normalize())
+  from.copy(Y).applyQuaternion(L[side].upperRest)
+  arm[side].setFromUnitVectors(from,target.set(s*(0.2+0.006*breath),-0.975,0.03).normalize())
  }
  const turns:Turns=(key,out)=>{
   const side=key.startsWith('left')?'left':key.startsWith('right')?'right':null
@@ -320,5 +335,5 @@ export function atEase(p:Puppet,heading:number,t:number){
   return true
  }
  const torso:TorsoTurns=(i,n,out)=>{out.setFromAxisAngle(X,-0.012*breath*(i+1)/n).premultiply(base);return true}
- p.solve(heading,turns,torso,p.hipsRest(new Vector3()))
+ p.solve(heading,turns,torso,p.hipsRest(restHips))
 }

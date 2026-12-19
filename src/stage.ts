@@ -1,8 +1,7 @@
 import {Matrix4,Quaternion,Vector3,type Object3D,type Scene} from 'three'
 import {managerFor,type RenderHook,type Wearer} from './henshin/reader'
-import {atEase,bodySign,drawn,Look,pointsOf,sameBody,type BodySign,type Puppet} from './look'
+import {atEase,Look,type BodySign,type Puppet} from './look'
 import {selectActorRig} from './pose-lib/adapters/xrift.mjs'
-import {canon} from './canon'
 import {Worn} from './wear'
 
 /**
@@ -19,13 +18,13 @@ export type TakeResult={ok:true;look:Look}|{ok:false;why:string}
 export function takeLook(scene:Scene,o:Owner,sign:BodySign|null):TakeResult{
  const found=selectActorRig({scene,userId:o.userId,isLocal:o.isLocal,feet:o.feet})
  if(found.status!=='ready'||!found.rig)return {ok:false,why:found.status+(found.diagnosis?.reason?': '+found.diagnosis.reason:'')}
+ let look:Look|undefined
  try{
-  if(sign&&!sameBody(sign,bodySign(canon(found.rig).info,pointsOf(drawn(scene,[found.rig.skeleton,...found.relatedSkeletons])))))return {ok:false,why:'another avatar now'}
-  const look=Look.take(scene,found.rig,found.relatedSkeletons,o.eyeHeight)
+  look=Look.take(scene,found.rig,found.relatedSkeletons,o.eyeHeight,sign)
   // a look that cannot be built must not be shown as if it could
-  look.puppet().dispose()
+  look.prepare()
   return {ok:true,look}
- }catch(error){return {ok:false,why:String(error)}}
+ }catch(error){look?.dispose();return {ok:false,why:error instanceof Error?error.message:String(error)}}
 }
 
 const RETRY_S=0.7
@@ -42,6 +41,7 @@ export class Stage{
  private hook:RenderHook
  private mgr:ReturnType<typeof managerFor>
  private broken=false
+ private active=new Set<string>()
  /** top: an object on the top of the stand, facing the front */
  constructor(private scene:Scene,private top:()=>Object3D|null){
   this.mgr=managerFor(scene)
@@ -67,7 +67,8 @@ export class Stage{
  update(t:number,wearers:Wearer[]){
   this.t=t
   this.look?.settle()
-  const on=new Set<string>()
+  const on=this.active
+  on.clear()
   if(this.look)for(const w of wearers){
    on.add(w.userId)
    let x=this.worn.get(w.userId)

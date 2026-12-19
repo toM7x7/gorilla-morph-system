@@ -6,7 +6,7 @@
 
 | 部分 | ファイル | 移すとき |
 |---|---|---|
-| 土台（体に依存しない） | `src/henshin/reader.ts`、`src/henshin/abilities.ts`、`src/pose-lib/` | そのままコピーする |
+| 土台（体に依存しない） | `src/henshin/reader.ts`、`src/henshin/abilities.ts`、`src/canon.ts` | [同期手順](sync.md)に従う。別途 `src/pose-lib/` が必要 |
 | 体（アイテムごと） | `src/wear.ts`、できることの一覧 | アイテムごとに書く |
 
 ### 土台がしていること
@@ -23,6 +23,8 @@ interface WornBody{
  pose(r:AvatarReading,w:Wearer):void   // 描く直前：r を読んで自分の姿勢を決め、w.feet の上に自分を置く
  nested(inside:boolean,w:Wearer|null):void // 鏡の中の描画の始まり・終わり（鏡では頭を出す）
  hide():void                            // 描くものがない（読めていない・着ていない）
+ done?():void                           // 描画中だけ足した人形をシーンから外す
+ after?():void                          // カメラなどの一時変更を戻す。重ねて呼んでも安全にする
 }
 ```
 
@@ -30,7 +32,7 @@ interface WornBody{
 
 ## 手順
 
-1. `src/henshin/`（reader.ts・abilities.ts）、`src/pose-lib/`、確認用の `src/dev/vrm-avatar.tsx`・`src/dev-motion/`・`dev-assets/mannequin.glb` をコピーする（最後の3つは確認ページ用で、配布物には入らない）
+1. 読む層の3ファイルと `src/pose-lib/` を用意する。必要なら確認用の `src/dev/vrm-avatar.tsx`・`src/dev-motion/`・`dev-assets/mannequin.glb` を開発ページだけに入れる。移植先の `wear.ts` はその体に合わせて維持する
 2. 体の動かし方を決める（下の表）
 3. `src/wear.ts` に `WornBody` を実装し、`AvatarReader` と組み合わせた `WearBridge` を作る（村人Aとゴリラロボの `src/wear.ts` が見本）
 4. `Item.tsx` につなぐ：誰が着ているか（`useInstanceState`）、着る・やめる場所（`Interactable`）、どこからでも元に戻れるキー（着ている間は台やござから離れているので、そこへ戻らないとやめられないと迷う。村人Aは B、VR は左の X）、毎フレーム `bridge.set(wearer)`、部屋を出た着用者を解放する処理、着ている間は体の普段の動き（NPC など）を止めること、やめたらその場から普段の動きに戻すこと
@@ -52,7 +54,7 @@ interface WornBody{
 - **一人称の頭**：本人の一人称では体の頭を描かない（鏡には映す）。頭がアバターの目より大きく前にある体は、頭がカメラの真下に来るよう体をずらす（ゴリラロボ）
 - **キー**：本体が使うキーを避ける。公式の資料にあるのは W/A/S/D・Space・Q/E・G・H・Esc。本番では C と V も本体に取られた（2026-11-19）。村人Aとゴリラロボでは Z・X・R・F を使っている。B は手乗り文鳥で本番に届くと確認済み
 - **VR のボタン**：A は本体のジャンプと座席から立つ、トリガーとグリップは掴む・使うに使われている。B（右）と Y（左）を使っている
-- **1人1つ**：同じ人が2つの変身を同時に着ると、両方が同じアバターを隠して描こうとしてぶつかる。今は防いでいない（今後の課題）
+- **1人1つ**：現行の reader 同士は同じ描画で同じ腰の骨に対する二重描画を抑える。旧版の併用や利用者ごとの優先順位は別途調整が必要
 
 ## はまった所
 
